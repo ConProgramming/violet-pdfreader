@@ -1,6 +1,6 @@
 mod legacy;
 use legacy::LegacyDocument;
-use reader_core::{ CancelToken, Document, PixelRect, RenderRequest, SearchHit, SearchOptions, Size};
+use reader_core::{ CancelToken, Document, PixelRect, RenderRequest, SearchHit, SearchOptions, Query, Size};
 use std::{fs::File, io::Read, path::{Path, PathBuf}};
 use violet::{
     device, faceplate::{self as fp, parts, semantics::{publish, UiElement, UiTreeSnapshot}, Typography},
@@ -72,7 +72,11 @@ fn data_dir() -> PathBuf {
     PathBuf::from("/data")
 }
 
-fn load_current(directory: &Path) -> Result<Option<LoadedDocument>> {
+fn token_valid(token: &str) -> bool {
+    matches!(token.len(), 6 | 16) && token.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn current_token(directory: &Path) -> Result<Option<String>> {
     let marker_path = directory.join("pdfreader.doc");
     let marker = match read_bounded(&marker_path, 40) {
         Ok(bytes) => bytes,
@@ -80,20 +84,50 @@ fn load_current(directory: &Path) -> Result<Option<LoadedDocument>> {
         Err(error) => return Err(error),
     };
     let token = std::str::from_utf8(&marker)?.trim();
-    if !matches!(token.len(), 6 | 16) || !token.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-        return Err("Invalid document marker".into());
-    }
+    if !token_valid(token) { return Err("Invalid document marker".into()); }
+    Ok(Some(token.to_owned()))
+}
+
+fn native_token(bytes: &[u8]) -> String {
+    use ring::digest::{digest, SHA256};
+    digest(&SHA256, bytes).as_ref()[..8].iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn load_current(directory: &Path) -> Result<Option<LoadedDocument>> {
+    let Some(token) = current_token(directory)? else { return Ok(None) };
     let path = directory.join(format!("pdfreader.{token}"));
     let doc = if token.len() == 6 {
         SourceDocument::Earlier(LegacyDocument::open(&path)?)
     } else {
-        SourceDocument::Native(open_pdf(read_bounded(&path, MAX_DOCUMENT)?)?)
+        let bytes = read_bounded(&path, MAX_DOCUMENT)?;
+        if native_token(&bytes) != token { return Err("PDF content does not match its import marker".into()); }
+        SourceDocument::Native(open_pdf(bytes)?)
     };
-    Ok(Some(LoadedDocument { doc, token: Some(token.to_owned()) }))
+    Ok(Some(LoadedDocument { doc, token: Some(token) }))
 }
 
 fn sample() -> Result<LoadedDocument> {
     Ok(LoadedDocument { doc: SourceDocument::Native(open_pdf(DEMO.to_vec())?), token: None })
+}
+
+fn previous_token(journal: &mut Journal, directory: &Path) -> Option<String> {
+    let saved = journal.load_str("");
+    if let Some((token, _)) = saved.split_once(':') {
+        if token_valid(token) { return Some(token.to_owned()); }
+    }
+    let bytes = read_bounded(&directory.join("pdfreader.page"), 512).ok()?;
+    let value = legacy::bounded_json(&bytes)?;
+    let token = value.get("token")?.as_str()?;
+    (token.len() == 6 && token_valid(token)).then(|| token.to_owned())
+}
+
+fn retire_previous(directory: &Path, previous: Option<&str>, current: &str) {
+    if let Some(old) = previous.filter(|old| *old != current && token_valid(old)) {
+        // Never retire a packet if another import has changed the committed pointer.
+        if current_token(directory).ok().flatten().as_deref() == Some(current) {
+            let _ = std::fs::remove_file(directory.join(format!("pdfreader.{old}")));
+        }
+    }
 }
 
 fn restore_position(journal: &mut Journal, directory: &Path, loaded: &LoadedDocument) -> usize {
@@ -233,6 +267,7 @@ impl Reader {
             Err(e) => (sample()?, Some(e.to_string())),
         };
         let mut journal = Journal::new(APP);
+        let previous = previous_token(&mut journal, &data_dir);
         let page = restore_position(&mut journal, &data_dir, &loaded);
         let title = loaded.doc.title();
         let mut reader = Self {
@@ -246,6 +281,11 @@ impl Reader {
         reader.render_image();
         if error.is_some() { reader.error = error; }
         reader.remember();
+        if reader.image.is_some() {
+            if let Some(current) = &reader.token {
+                retire_previous(&reader.data_dir, previous.as_deref(), current);
+            }
+        }
         Ok(reader)
     }
 
@@ -308,6 +348,7 @@ impl Reader {
             Ok(image) => image,
             Err(e) => { self.error = Some(e.to_string()); return; }
         };
+        let previous = self.token.clone();
         self.title = loaded.doc.title();
         self.doc = loaded.doc;
         self.token = loaded.token;
@@ -321,6 +362,9 @@ impl Reader {
         self.query.clear();
         self.search_message = self.default_search_message();
         self.remember();
+        if let Some(current) = &self.token {
+            retire_previous(&self.data_dir, previous.as_deref(), current);
+        }
     }
 
     fn search(&mut self) {
@@ -335,18 +379,24 @@ impl Reader {
             self.search_message = self.default_search_message();
             return;
         };
-        // Per-page search uses the core's real text layer and preserves match rectangles.
+        // Query the bounded text index for offsets first; resolve rectangles only for
+        // the retained matches, avoiding an unbounded hit vector from a single page.
+        let query = match Query::new(&self.query, SearchOptions::default()) {
+            Ok(query) => query,
+            Err(_) => { self.search_message = "Invalid search".into(); return; }
+        };
         for page in 0..doc.page_count() {
-            match doc.text_page(page) {
-                Ok(text) => {
-                    let room = 256 - self.hits.len();
-                    self.hits.extend(text.find(&self.query, SearchOptions::default()).into_iter().take(room));
-                    if self.hits.len() >= 256 {
-                        break;
-                    }
+            let room = 256 - self.hits.len();
+            let matches = doc.find_on_page(page, &query, room)
+                .and_then(|(_, matches)| doc.resolve_matches(page, &matches));
+            match matches {
+                Ok(hits) => {
+                    self.hits.extend(hits.into_iter().take(room));
+                    if self.hits.len() >= 256 { break; }
                 }
-                Err(e) => {
-                    self.search_message = format!("Search stopped: {e}");
+                Err(error) => {
+                    self.search_message = "Search stopped".into();
+                    self.error = Some(error.to_string());
                     return;
                 }
             }
@@ -678,8 +728,10 @@ mod tests {
         std::fs::create_dir(&dir)?;
         let result = (|| -> Result<()> {
             assert!(load_current(&dir)?.is_none());
-            std::fs::write(dir.join("pdfreader.0123456789abcdef"), DEMO)?;
-            std::fs::write(dir.join("pdfreader.doc"), "0123456789abcdef")?;
+            let native = native_token(DEMO);
+            let native_path = dir.join(format!("pdfreader.{native}"));
+            std::fs::write(&native_path, DEMO)?;
+            std::fs::write(dir.join("pdfreader.doc"), &native)?;
             let loaded = load_current(&dir)?.unwrap();
             assert!(loaded.doc.is_searchable());
             assert_eq!(loaded.doc.page_count(), 2);
@@ -695,6 +747,13 @@ mod tests {
             std::fs::write(dir.join("pdfreader.page"), br#"{"token":"123abc","index":0}"#)?;
             assert_eq!(previous_position(&dir, "123abc", 0), Some(0));
             assert_eq!(previous_position(&dir, "987abc", 2), None);
+            retire_previous(&dir, Some(&native), "123abc");
+            assert!(!native_path.exists());
+            std::fs::write(&native_path, b"substituted bytes")?;
+            retire_previous(&dir, Some(&native), "987abc");
+            assert!(native_path.exists());
+            std::fs::write(dir.join("pdfreader.doc"), &native)?;
+            assert!(load_current(&dir).is_err());
             std::fs::write(dir.join("pdfreader.doc"), "../private")?;
             assert!(load_current(&dir).is_err());
             Ok(())

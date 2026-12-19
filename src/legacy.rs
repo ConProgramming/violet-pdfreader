@@ -155,7 +155,11 @@ impl LegacyDocument {
                 let sx = (u64::from(x + col) * u64::from(frame.width) / u64::from(w)) as usize;
                 let src = (sy * frame.width as usize + sx) * 4;
                 let dest = (row as usize * rw as usize + col as usize) * 4;
-                pixels[dest..dest + 4].copy_from_slice(&source[src..src + 4]);
+                // The original Swift/PDFKit pack used little-endian premultiplied BGRA.
+                // The native renderer and common presentation buffer use RGBA.
+                pixels[dest..dest + 4].copy_from_slice(&[
+                    source[src + 2], source[src + 1], source[src], source[src + 3],
+                ]);
             }
         }
         Ok(pixels)
@@ -167,7 +171,7 @@ pub(crate) fn synthetic_packet(invalid: bool) -> Vec<u8> {
     use flate2::{write::ZlibEncoder, Compression};
     use std::io::Write;
     let mut writer = ZlibEncoder::new(Vec::new(), Compression::fast());
-    writer.write_all(&[250, 20, 10, 255, 15, 30, 200, 255]).unwrap();
+    writer.write_all(&[10, 20, 250, 255, 200, 30, 15, 255]).unwrap();
     let compressed = writer.finish().unwrap();
     let count = compressed.len();
     let metadata = format!("{{\"title\":\"Fixture\",\"pages\":[{{\"fit\":[2,1,0,{count}],\"zoom\":[2,1,0,{count}]}}]}}");

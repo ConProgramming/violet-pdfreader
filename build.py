@@ -4,6 +4,8 @@ import argparse
 import json
 import os
 import shlex
+import re
+import tempfile
 import shutil
 import subprocess
 import sys
@@ -23,8 +25,9 @@ def check_source(path, expected):
     sha = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
     if sha != expected:
         raise ValueError(f"Source checkout is not at the reviewed pin {expected}.")
-    for options in ([], ["--cached"]):
-        subprocess.run(["git", "-C", str(source), "diff", "--quiet", *options], check=True)
+    status = subprocess.check_output(["git", "-C", str(source), "status", "--porcelain", "--untracked-files=all"])
+    if status:
+        raise ValueError("Dependency source checkout has uncommitted or untracked content.")
     return source
 
 
@@ -49,7 +52,9 @@ def args():
     parser.add_argument("--cargo-home", type=Path)
     parser.add_argument("--target-dir", type=Path)
     parser.add_argument("--guest", action="store_true")
-    parser.add_argument("--test", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--test", action="store_true")
+    mode.add_argument("--check", action="store_true", help="typecheck the full app and tests without linking")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--jobs", type=int, default=2)
     return parser.parse_args()
@@ -71,15 +76,18 @@ def build(options):
     env["DYLD_LIBRARY_PATH"] = str(toolchain / "lib") + (":" + env["DYLD_LIBRARY_PATH"] if env.get("DYLD_LIBRARY_PATH") else "")
     prefixes = [(ROOT, "/build/pdfreader"), (darkline, "/build/darkline"), (violet, "/build/violet"),
                 (cargo_home, "/build/cargo"), (toolchain, "/build/rust"), (output, "/build/target"),
-                (Path.home(), "/build/home")]
+                (Path.home(), "/build/user")]
     flags = [f"--remap-path-prefix={path}={replacement}" for path, replacement in prefixes]
     flags += ["-C", "debuginfo=0"]
-    command = [cargo, "test" if options.test else "build", "--manifest-path", ROOT / "Cargo.toml",
+    operation = "check" if options.check else "test" if options.test else "build"
+    command = [cargo, operation, "--manifest-path", ROOT / "Cargo.toml",
                "--release", "--locked", "--jobs", str(options.jobs)]
+    if options.check:
+        command.append("--tests")
     if options.offline:
         command.append("--offline")
     if options.guest:
-        if options.test or not options.cross_tools:
+        if options.test or options.check or not options.cross_tools:
             raise ValueError("Guest builds require --cross-tools and use host tests separately.")
         stock = options.cross_tools.resolve(strict=True)
         seal = output / "relro-seal.o"
@@ -107,21 +115,34 @@ def build(options):
         command += ["--target", TRIPLE]
     env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
     run(command, env=env)
-    if options.test:
+    if options.test or options.check:
         return
     binary = output / (TRIPLE if options.guest else "") / "release/pdfreader"
     if options.guest:
         sys.path.insert(0, str(violet / "tools"))
         import elf_check
-        details = elf_check.inspect(binary.read_bytes(), "aarch64")
+        data = binary.read_bytes()
+        details = elf_check.inspect(data, "aarch64")
         if not details or not details["pie"] or elf_check.problems(details):
             raise ValueError("Guest binary failed Violet's native ELF verification.")
-        bundle = ROOT / "build/bundle"
-        bundle.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(binary, bundle / "pdfreader")
-        artifact = ROOT / "build/pdfreader.vbdl"
-        run([sys.executable, violet / "tools/vbundle.py", "--dir", bundle, "--entry", "pdfreader", "-o", artifact])
-        run([sys.executable, violet / "tools/vbundle.py", "--inspect", artifact])
+        forbidden = [str(path).encode() for path, _ in prefixes] + [str(stock).encode()]
+        if any(value in data for value in forbidden) or re.search(
+            rb"/Users/[^/\x00\s]+/|/home/[^/\x00\s]+/|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{36,}", data
+        ):
+            raise ValueError("Guest binary contains a local path or credential-shaped value.")
+        build_dir = ROOT / "build"
+        build_dir.mkdir(exist_ok=True)
+        artifact = build_dir / "pdfreader.vbdl"
+        # VBDL walks the entire source directory. Pack only a fresh, verified executable.
+        with tempfile.TemporaryDirectory(prefix="pdfreader-bundle-", dir=build_dir) as temporary:
+            staging = Path(temporary)
+            bundle = staging / "bundle"
+            bundle.mkdir()
+            shutil.copy2(binary, bundle / "pdfreader")
+            candidate = staging / "pdfreader.vbdl"
+            run([sys.executable, violet / "tools/vbundle.py", "--dir", bundle, "--entry", "pdfreader", "-o", candidate])
+            run([sys.executable, violet / "tools/vbundle.py", "--inspect", candidate])
+            os.replace(candidate, artifact)
     else:
         print(binary)
 

@@ -6,6 +6,7 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 flate2 = "=1.1.11"
+ring = "=0.17.14"
 reader-core = { path = "deps/darkline/crates/core", default-features = false }
 violet = { path = "deps/violet/apps/lib/violet", default-features = false, features = ["image-fonts"] }
 
