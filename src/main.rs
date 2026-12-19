@@ -1,7 +1,9 @@
 mod legacy;
+mod search;
 use legacy::LegacyDocument;
-use reader_core::{ CancelToken, Document, PixelRect, RenderRequest, SearchHit, SearchOptions, Query, Size};
-use std::{fs::File, io::Read, path::{Path, PathBuf}};
+use search::{LocatedMatch, SearchTask};
+use reader_core::{CancelToken, Document, PixelRect, RenderRequest, SearchHit, SearchOptions, Size};
+use std::{fs::File, io::Read, path::{Path, PathBuf}, sync::mpsc::TryRecvError, time::{Duration, Instant}};
 use violet::{
     device, faceplate::{self as fp, parts, semantics::{publish, UiElement, UiTreeSnapshot}, Typography},
     keyboard::{self, Key, Keyboard}, store::Journal, rgb, Canvas, Fonts, Rect, Screen,
@@ -12,10 +14,12 @@ const DEMO: &[u8] = include_bytes!("../fixtures/quarterly-brief.pdf");
 const MAX_DOCUMENT: usize = 16 * 1024 * 1024;
 const MAX_PAGES: usize = 500;
 const MAX_PAGE_SIDE: f32 = 1_000_000.0;
+const TEXT_INDEX_BUDGET: usize = 8 * 1024 * 1024;
 const VIEW: Rect = Rect::new(32, 258, 688, 1298);
 const SOURCE: Rect = Rect::new(32, 202, 452, 252);
 const OPEN: Rect = Rect::new(468, 192, 688, 252);
-const PAGE_LABEL: Rect = Rect::new(32, 1308, 688, 1354);
+const PAGE_LABEL: Rect = Rect::new(32, 1308, 216, 1354);
+const SEARCH_LABEL: Rect = Rect::new(220, 1308, 476, 1354);
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -33,6 +37,7 @@ fn open_pdf(bytes: Vec<u8>) -> Result<Document> {
     if doc.page_count() == 0 || doc.page_count() > MAX_PAGES {
         return Err("Document must contain 1 to 500 pages".into());
     }
+    doc.set_text_index_budget(TEXT_INDEX_BUDGET);
     Ok(doc)
 }
 
@@ -236,14 +241,17 @@ struct Reader {
     query: String,
     editing: bool,
     keyboard: Keyboard,
-    hits: Vec<SearchHit>,
+    search_task: Option<SearchTask>,
+    hits: Vec<LocatedMatch>,
+    capped: bool,
     hit: Option<usize>,
+    highlight: Option<SearchHit>,
     search_message: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
-    Open, Previous, Next, Zoom, Search, Find, Cancel, NextHit,
+    Open, Previous, Next, Zoom, Search, Find, Cancel, NextHit, StopSearch,
 }
 
 fn control_rect(action: Action) -> Rect {
@@ -254,7 +262,7 @@ fn control_rect(action: Action) -> Rect {
         Action::Zoom => Rect::new(368, 1360, 520, 1458),
         Action::Search => Rect::new(536, 1360, 688, 1458),
         Action::Find => Rect::new(480, 276, 688, 362),
-        Action::NextHit => Rect::new(484, 1308, 688, 1354),
+        Action::NextHit | Action::StopSearch => Rect::new(484, 1308, 688, 1354),
     }
 }
 
@@ -274,7 +282,8 @@ impl Reader {
             doc: loaded.doc, token: loaded.token, journal, data_dir, title,
             page, zoomed: false, pan: (0, 0),
             image: None, error: None, query: String::new(), editing: false,
-            keyboard: Keyboard::with_action("search"), hits: Vec::new(), hit: None,
+            keyboard: Keyboard::with_action("search"), search_task: None,
+            hits: Vec::new(), capped: false, hit: None, highlight: None,
             search_message: String::new(),
         };
         reader.search_message = reader.default_search_message();
@@ -357,8 +366,7 @@ impl Reader {
         self.pan = pan;
         self.image = Some(image);
         self.error = None;
-        self.hits.clear();
-        self.hit = None;
+        self.clear_search();
         self.query.clear();
         self.search_message = self.default_search_message();
         self.remember();
@@ -367,40 +375,52 @@ impl Reader {
         }
     }
 
-    fn search(&mut self) {
-        self.editing = false;
+    fn clear_search(&mut self) {
+        self.search_task = None;
         self.hits.clear();
+        self.capped = false;
         self.hit = None;
+        self.highlight = None;
+    }
+
+    fn begin_search(&mut self) {
+        self.editing = false;
+        self.clear_search();
         if self.query.trim().is_empty() {
             self.search_message.clear();
             return;
         }
-        let SourceDocument::Native(doc) = &self.doc else {
+        if !self.doc.is_searchable() {
             self.search_message = self.default_search_message();
             return;
-        };
-        // Query the bounded text index for offsets first; resolve rectangles only for
-        // the retained matches, avoiding an unbounded hit vector from a single page.
-        let query = match Query::new(&self.query, SearchOptions::default()) {
-            Ok(query) => query,
-            Err(_) => { self.search_message = "Invalid search".into(); return; }
-        };
-        for page in 0..doc.page_count() {
-            let room = 256 - self.hits.len();
-            let matches = doc.find_on_page(page, &query, room)
-                .and_then(|(_, matches)| doc.resolve_matches(page, &matches));
-            match matches {
-                Ok(hits) => {
-                    self.hits.extend(hits.into_iter().take(room));
-                    if self.hits.len() >= 256 { break; }
-                }
-                Err(error) => {
-                    self.search_message = "Search stopped".into();
-                    self.error = Some(error.to_string());
-                    return;
-                }
+        }
+        match SearchTask::new(&self.query) {
+            Ok(task) => {
+                self.search_task = Some(task);
+                self.search_message = format!("Search 0/{}", self.doc.page_count());
+            }
+            Err(_) => self.search_message = "Invalid search".into(),
+        }
+    }
+
+    fn advance_search(&mut self) {
+        let (Some(task), SourceDocument::Native(doc)) = (&mut self.search_task, &self.doc) else { return; };
+        match task.advance(doc) {
+            Ok(false) => {
+                self.search_message = format!("Search {}/{}", task.scanned, doc.page_count());
+                return;
+            }
+            Ok(true) => {}
+            Err(error) => {
+                self.clear_search();
+                self.search_message = "Search stopped".into();
+                self.error = Some(error.to_string());
+                return;
             }
         }
+        let task = self.search_task.take().expect("active search");
+        self.hits = task.matches;
+        self.capped = task.capped;
         if self.hits.is_empty() {
             self.search_message = "No matches".into();
         } else {
@@ -411,20 +431,35 @@ impl Reader {
     fn select_hit(&mut self, index: usize) {
         if self.hits.is_empty() { return; }
         let index = index % self.hits.len();
+        let selected = self.hits[index];
         self.hit = Some(index);
-        let page = self.hits[index].page;
-        self.zoomed = false;
-        self.move_to(page);
-        self.search_message = format!("{}/{} matches", index + 1, self.hits.len());
+        if self.zoomed || selected.page != self.page || self.image.is_none() {
+            self.zoomed = false;
+            self.move_to(selected.page);
+        } else {
+            // Another hit on the fitted page only changes its highlight.
+            self.error = None;
+        }
+        self.highlight = None;
+        if let SourceDocument::Native(doc) = &self.doc {
+            match doc.resolve_matches(selected.page, &[selected.offset]) {
+                Ok(hits) => self.highlight = hits.into_iter().next(),
+                Err(error) => self.error = Some(error.to_string()),
+            }
+        }
+        let more = if self.capped { "+" } else { "" };
+        self.search_message = format!("{}/{}{more} matches", index + 1, self.hits.len());
     }
 
     fn enabled(&self, a: Action) -> bool {
+        if self.search_task.is_some() { return a == Action::StopSearch; }
         match a {
             Action::Previous => self.page > 0,
             Action::Next => self.page + 1 < self.doc.page_count(),
             Action::NextHit => self.hits.len() > 1,
             Action::Search => self.doc.is_searchable(),
             Action::Find => self.doc.is_searchable() && !self.query.trim().is_empty(),
+            Action::StopSearch => false,
             _ => true,
         }
     }
@@ -432,6 +467,8 @@ impl Reader {
     fn actions(&self) -> &'static [Action] {
         if self.editing {
             &[Action::Cancel, Action::Find]
+        } else if self.search_task.is_some() {
+            &[Action::Open, Action::Previous, Action::Next, Action::Zoom, Action::Search, Action::StopSearch]
         } else {
             &[Action::Open, Action::Previous, Action::Next, Action::Zoom, Action::Search, Action::NextHit]
         }
@@ -456,9 +493,13 @@ impl Reader {
                 self.keyboard = Keyboard::with_action("search");
                 self.keyboard.stand();
             }
-            Action::Find => self.search(),
+            Action::Find => self.begin_search(),
             Action::Cancel => self.editing = false,
             Action::NextHit => self.select_hit(self.hit.unwrap_or(0) + 1),
+            Action::StopSearch => {
+                self.clear_search();
+                self.search_message = "Search canceled".into();
+            }
         }
     }
 
@@ -479,6 +520,7 @@ impl Reader {
             Action::Find => ("find", "Search"),
             Action::Cancel => ("cancel", "Cancel"),
             Action::NextHit => ("next-hit", "Next hit"),
+            Action::StopSearch => ("stop-search", "Stop"),
         }
     }
 
@@ -508,7 +550,7 @@ impl Reader {
             elements.push(query);
         } else {
             elements.push(page);
-            let mut result = UiElement::from_rect("search-status", "label", "Search result", Rect::new(32, 1308, 460, 1354));
+            let mut result = UiElement::from_rect("search-status", "label", "Search result", SEARCH_LABEL);
             result.value = Some(self.search_message.clone());
             elements.push(result);
         }
@@ -521,7 +563,7 @@ impl Reader {
             elements.push(el);
         }
         if let Err(e) = publish(&UiTreeSnapshot {
-            app: APP.into(), elements, editing: self.editing, searching: self.editing,
+            app: APP.into(), elements, editing: self.editing, searching: self.editing || self.search_task.is_some(),
             scroll_y: self.pan.1 as i32,
         }) { eprintln!("semantic publish: {e}"); }
     }
@@ -560,7 +602,7 @@ fn render(c: &mut Canvas, f: &Typography, fonts: &Fonts, r: &Reader, pressed: Op
                     *dst = rgb(rgba[0], rgba[1], rgba[2]);
                 }
             }
-            if let Some(hit) = r.hit.and_then(|i| r.hits.get(i)).filter(|hit| hit.page == r.page) {
+            if let Some(hit) = r.highlight.as_ref().filter(|hit| hit.page == r.page) {
                 for rect in &hit.rects {
                     let highlight = Rect::new(
                         image.x + (rect.x0 * image.scale) as i32 - image.origin_x as i32,
@@ -585,7 +627,8 @@ fn render(c: &mut Canvas, f: &Typography, fonts: &Fonts, r: &Reader, pressed: Op
         }
         parts::one_line(c, f, fp::t().label, &r.headline(), 16.0, 657.0, 92.0, fp::g().ink_1);
         parts::one_line(c, f, fp::t().label, &r.search_message, 110.0, 657.0, 128.0, fp::g().ink_2);
-        if !r.hits.is_empty() { show_control(c, f, r, Action::NextHit, pressed); }
+        if r.search_task.is_some() { show_control(c, f, r, Action::StopSearch, pressed); }
+        else if !r.hits.is_empty() { show_control(c, f, r, Action::NextHit, pressed); }
         for a in [Action::Previous, Action::Next, Action::Zoom, Action::Search] {
             show_control(c, f, r, a, pressed);
         }
@@ -607,7 +650,31 @@ fn gui() -> Result<()> {
     render(&mut c, &f, &fonts, &r, pressed);
     screen.show_all(&c);
     r.publish();
-    while let Ok(e) = events.recv() {
+    let mut last_present = Instant::now();
+    loop {
+        let e = if active && r.search_task.is_some() && pressed != Some(Action::StopSearch) {
+            match events.try_recv() {
+                Ok(e) => e,
+                Err(TryRecvError::Empty) => {
+                    // Between each page, pending input and lifecycle messages have
+                    // priority. Keep progress at a modest presentation rate.
+                    r.advance_search();
+                    if r.search_task.is_none() || last_present.elapsed() >= Duration::from_millis(100) {
+                        render(&mut c, &f, &fonts, &r, pressed);
+                        screen.show_all(&c);
+                        r.publish();
+                        last_present = Instant::now();
+                    }
+                    continue;
+                }
+                Err(TryRecvError::Disconnected) => break,
+            }
+        } else {
+            match events.recv() {
+                Ok(e) => e,
+                Err(_) => break,
+            }
+        };
         if e.kind == device::LIFECYCLE {
             match e.value {
                 device::FOCUS_GAINED => { active = true; fp::refresh(); }
@@ -618,6 +685,10 @@ fn gui() -> Result<()> {
                     keyboard_touch = false;
                     continue;
                 }
+                device::LOW_MEMORY => {
+                    if let SourceDocument::Native(doc) = &r.doc { doc.trim_text(); }
+                    continue;
+                }
                 device::QUIT => break,
                 _ => continue,
             }
@@ -625,19 +696,19 @@ fn gui() -> Result<()> {
             if r.editing && (keyboard_touch || (e.kind == device::TOUCH_DOWN && e.y >= keyboard::TOP)) {
                 keyboard_touch = e.kind != device::TOUCH_UP;
                 for key in r.keyboard.touch(e.kind, e.x, e.y, &r.query) {
-                    if key == Key::Go { r.search(); break; }
+                    if key == Key::Go { r.begin_search(); break; }
                     r.keyboard.press(key, &mut r.query, 80);
                 }
             } else if r.editing && keyboard::from_event(&e).is_some() {
                 let key = keyboard::from_event(&e).expect("keyboard event");
-                if key == Key::Go { r.search(); } else { r.keyboard.press(key, &mut r.query, 80); }
+                if key == Key::Go { r.begin_search(); } else { r.keyboard.press(key, &mut r.query, 80); }
             } else {
                 match e.kind {
                     device::TOUCH_DOWN => {
                         pressed = r.actions().iter().copied().find(|&a| r.enabled(a)
                             && (a != Action::NextHit || !r.hits.is_empty())
                             && control_rect(a).contains(e.x, e.y));
-                        if pressed.is_none() && !r.editing && VIEW.contains(e.x, e.y) {
+                        if pressed.is_none() && !r.editing && r.search_task.is_none() && VIEW.contains(e.x, e.y) {
                             drag = Some((e.x, e.y));
                         }
                     }
@@ -667,6 +738,7 @@ fn gui() -> Result<()> {
         render(&mut c, &f, &fonts, &r, pressed);
         screen.show_all(&c);
         r.publish();
+        last_present = Instant::now();
     }
     Ok(())
 }
