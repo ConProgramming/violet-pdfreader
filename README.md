@@ -29,7 +29,7 @@ python3 build.py --darkline-source "$DARKLINE_CHECKOUT" \
   --cross-tools "$VIOLET_CROSS_TOOLS" --guest --offline
 ```
 
-For source-only review, use the same build arguments with `--check --offline` to typecheck the app and its tests without linking.
+The import transaction fixtures run separately with `python3 -m unittest discover -s tests -v`. For source-only review, use the same build arguments with `--check --offline` to typecheck the app and its tests without linking.
 
 The native app entry is `pdfreader`; the build checks the AArch64 ELF loader requirements and creates `build/pdfreader.vbdl`. Publish the eventual release under a Store-compatible repository slug such as `violet-pdfreader`; the Store derives the package ID from the repository name. Verify that the ID resolves to the existing `pdfreader` identity so app-owned data is retained. A real in-place guest upgrade must be verified on an isolated test profile before release.
 
