@@ -74,9 +74,11 @@ def build(options):
     cargo_home = (options.cargo_home or Path(os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")))).resolve()
     env = dict(os.environ, CARGO_HOME=str(cargo_home), RUSTC=str(compiler), CARGO_TARGET_DIR=str(output))
     env["DYLD_LIBRARY_PATH"] = str(toolchain / "lib") + (":" + env["DYLD_LIBRARY_PATH"] if env.get("DYLD_LIBRARY_PATH") else "")
-    prefixes = [(ROOT, "/build/pdfreader"), (darkline, "/build/darkline"), (violet, "/build/violet"),
-                (cargo_home, "/build/cargo"), (toolchain, "/build/rust"), (output, "/build/target"),
-                (Path.home(), "/build/user")]
+    prefixes = [(Path.home(), "/build/user"), (ROOT, "/build/pdfreader"),
+                (darkline, "/build/darkline"), (violet, "/build/violet"),
+                (cargo_home, "/build/cargo"), (toolchain, "/build/rust"), (output, "/build/target")]
+    # Rust uses the last matching prefix, so narrower paths must come later.
+    prefixes.sort(key=lambda entry: len(str(entry[0])))
     flags = [f"--remap-path-prefix={path}={replacement}" for path, replacement in prefixes]
     flags += ["-C", "debuginfo=0"]
     operation = "check" if options.check else "test" if options.test else "build"
@@ -126,7 +128,7 @@ def build(options):
         if not details or not details["pie"] or elf_check.problems(details):
             raise ValueError("Guest binary failed Violet's native ELF verification.")
         forbidden = [str(path).encode() for path, _ in prefixes] + [str(stock).encode()]
-        if any(value in data for value in forbidden) or re.search(
+        if b"/build/user/" in data or any(value in data for value in forbidden) or re.search(
             rb"/Users/[^/\x00\s]+/|/home/[^/\x00\s]+/|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{36,}", data
         ):
             raise ValueError("Guest binary contains a local path or credential-shaped value.")
